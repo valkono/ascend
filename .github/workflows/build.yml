@@ -12,6 +12,7 @@ jobs:
       - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35"'
       - run: ln -s "$ANDROID_HOME" "$HOME/android-sdk"
       - run: bash ascend-setup.sh
+      - run: bash accounts.sh
       - uses: actions/upload-artifact@v6
         with:
           name: ascend-apk
