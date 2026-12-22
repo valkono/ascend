@@ -13,6 +13,7 @@ jobs:
       - run: ln -s "$ANDROID_HOME" "$HOME/android-sdk"
       - run: bash ascend-setup.sh
       - run: bash accounts.sh
+      - run: bash instances.sh
       - uses: actions/upload-artifact@v6
         with:
           name: ascend-apk
