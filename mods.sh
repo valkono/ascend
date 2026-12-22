@@ -104,4 +104,188 @@ class CurseForge(private val key: String) : ModSource {
 }
 EOF
 
-cat > "$K/ui/Discover.kt" <
+cat > "$K/ui/Discover.kt" <<'EOF'
+package com.ascend.launcher.ui
+
+import android.app.Application
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.ascend.launcher.Instance
+import com.ascend.launcher.LauncherViewModel
+import com.ascend.launcher.mods.*
+import java.io.File
+import java.net.URL
+import java.security.MessageDigest
+import kotlinx.coroutines.*
+
+class ModsViewModel(app: Application) : AndroidViewModel(app) {
+    private val prefs = app.getSharedPreferences("mods", 0)
+    var source by mutableStateOf("Modrinth")
+    var key by mutableStateOf(prefs.getString("cfKey", "").orEmpty())
+    var results by mutableStateOf(emptyList<Mod>())
+    var installed by mutableStateOf(emptyList<String>())
+    var message by mutableStateOf("")
+    var busy by mutableStateOf(false)
+    private var searching: Job? = null
+
+    private fun folder(i: Instance) =
+        File(getApplication<Application>().filesDir, "instances/${i.id}/mods")
+
+    private fun api(): ModSource {
+        if (source == "Modrinth") return Modrinth()
+        require(key.isNotBlank()) { "Paste your CurseForge API key" }
+        prefs.edit().putString("cfKey", key.trim()).apply()
+        return CurseForge(key.trim())
+    }
+
+    fun refresh(i: Instance) {
+        installed = folder(i).list().orEmpty().filter { it.endsWith(".jar") }.sorted()
+    }
+
+    fun remove(i: Instance, name: String) {
+        File(folder(i), name).delete()
+        refresh(i)
+    }
+
+    fun search(i: Instance, query: String) {
+        searching?.cancel()
+        results = emptyList()
+        message = "Searching…"
+        searching = viewModelScope.launch {
+            try {
+                val s = api()
+                results = withContext(Dispatchers.IO) { s.search(query, i.version, i.loader) }
+                message = if (results.isEmpty()) "No mods found" else ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = e.message ?: "Search failed"
+            }
+        }
+    }
+
+    fun install(i: Instance, mod: Mod) {
+        busy = true
+        message = "Installing ${mod.title}…"
+        viewModelScope.launch {
+            try {
+                val s = api()
+                val count = withContext(Dispatchers.IO) {
+                    val queue = ArrayDeque(listOf(Dep(mod.id)))
+                    val seen = mutableSetOf<String>()
+                    val files = mutableListOf<ModFile>()
+                    while (queue.isNotEmpty()) {
+                        val d = queue.removeFirst()
+                        if (!seen.add(d.project.ifEmpty { d.version })) continue
+                        val f = s.file(d, i.version, i.loader)
+                        files += f
+                        queue.addAll(f.deps)
+                    }
+                    files.forEach { download(folder(i), it) }
+                    files.size
+                }
+                message = "Installed ${mod.title} ($count files)"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                message = e.message ?: "Install failed"
+            }
+            refresh(i)
+            busy = false
+        }
+    }
+
+    private fun download(dir: File, f: ModFile) {
+        dir.mkdirs()
+        val target = File(dir, File(f.name).name)
+        val part = File(dir, target.name + ".part")
+        val digest = MessageDigest.getInstance("SHA-1")
+        URL(f.url).openStream().use { input ->
+            part.outputStream().use { out ->
+                val buffer = ByteArray(65536)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                    out.write(buffer, 0, n)
+                }
+            }
+        }
+        val hash = digest.digest().joinToString("") { "%02x".format(it) }
+        if (f.sha1.isNotEmpty() && !hash.equals(f.sha1, true)) {
+            part.delete()
+            error("Download was corrupted. Try again.")
+        }
+        check(part.renameTo(target)) { "Couldn’t save ${target.name}" }
+    }
+}
+
+@Composable
+fun DiscoverScreen(
+    vm: ModsViewModel = viewModel(),
+    launcher: LauncherViewModel = viewModel(),
+) {
+    val instance = launcher.current
+    var query by remember { mutableStateOf("") }
+    if (instance == null || instance.loader == "Vanilla") {
+        Text("Select a Fabric, Forge, NeoForge or Quilt instance first.",
+            Modifier.padding(24.dp))
+        return
+    }
+    LaunchedEffect(instance.id, vm.source) {
+        vm.refresh(instance)
+        vm.search(instance, query)
+    }
+    LazyColumn(
+        contentPadding = PaddingValues(20.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        item {
+            Text("${instance.name}: ${instance.version}, ${instance.loader}")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Modrinth", "CurseForge").forEach {
+                    FilterChip(selected = vm.source == it, enabled = !vm.busy,
+                        onClick = { vm.source = it }, label = { Text(it) })
+                }
+            }
+            if (vm.source == "CurseForge") OutlinedTextField(vm.key, { vm.key = it },
+                label = { Text("API key") }, singleLine = true,
+                visualTransformation = PasswordVisualTransformation())
+            OutlinedTextField(query, { query = it },
+                label = { Text("Search mods") }, singleLine = true)
+            Button(onClick = { vm.search(instance, query) }) { Text("Search") }
+            Text(vm.message)
+        }
+        if (vm.installed.isNotEmpty()) item { Text("Installed") }
+        items(vm.installed) { name ->
+            ListItem(headlineContent = { Text(name) }, trailingContent = {
+                TextButton(onClick = { vm.remove(instance, name) }) { Text("Remove") }
+            })
+        }
+        items(vm.results) { mod ->
+            OutlinedCard(Modifier.fillMaxWidth()) {
+                ListItem(
+                    headlineContent = { Text(mod.title) },
+                    supportingContent = { Text(mod.summary, maxLines = 2) },
+                    trailingContent = {
+                        TextButton(enabled = !vm.busy,
+                            onClick = { vm.install(instance, mod) }) { Text("Install") }
+                    },
+                )
+            }
+        }
+    }
+}
+EOF
+
+cd "$P"
+./gradlew assembleDebug --no-daemon
