@@ -16,6 +16,7 @@ jobs:
       - run: bash instances.sh
       - run: bash mods.sh
       - run: bash glass.sh
+      - run: bash background.sh
       - uses: actions/upload-artifact@v6
         with:
           name: ascend-apk
